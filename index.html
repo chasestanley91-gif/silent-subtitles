@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#000000">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Silent Subtitles</title>
+<style>
+  :root { --bg:#000; --fg:#f4f4f4; --dim:#8a8f98; --accent:#4ade80; --think:#60a5fa; --hear:#fbbf24; --err:#f87171; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--fg);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif; overflow:hidden; }
+  #app { display:flex; flex-direction:column; height:100%; height:100dvh;
+    padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+  header { display:flex; align-items:center; gap:10px; padding:12px 14px; }
+  #dot { width:14px; height:14px; border-radius:50%; background:#444; flex:none; }
+  #dot.listening { background:var(--accent); box-shadow:0 0 10px var(--accent); }
+  #dot.hearing { background:var(--hear); box-shadow:0 0 10px var(--hear); }
+  #dot.thinking { background:var(--think); animation:pulse 1s infinite; }
+  #dot.error { background:var(--err); }
+  @keyframes pulse { 50% { opacity:.25; } }
+  #statusText { color:var(--dim); font-size:14px; flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .iconbtn { background:none; border:1px solid #333; color:var(--dim); border-radius:10px; padding:7px 12px; font-size:14px; }
+  main { flex:1; display:flex; flex-direction:column; justify-content:center; padding:8px 20px; min-height:0; }
+  #question { color:var(--dim); font-size:16px; text-align:center; margin-bottom:14px; min-height:22px; font-style:italic; }
+  #answer { text-align:center; font-weight:600; line-height:1.28; overflow-y:auto; max-height:100%; word-wrap:break-word; }
+  #answer.placeholder { color:#555; font-weight:400; }
+  footer { padding:12px 16px 18px; }
+  #main { width:100%; padding:18px; font-size:20px; font-weight:700; border:none; border-radius:16px; background:var(--accent); color:#04210f; }
+  #main.stop { background:#ef4444; color:#fff; }
+  #history, #settings { position:fixed; inset:0; background:#0b0b0d; z-index:10; display:none; flex-direction:column;
+    padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom); }
+  #history.open, #settings.open { display:flex; }
+  .panelhead { display:flex; justify-content:space-between; align-items:center; padding:14px 16px; border-bottom:1px solid #222; font-weight:700; }
+  .panelbody { flex:1; overflow-y:auto; padding:14px 16px; }
+  .qa { margin-bottom:18px; }
+  .qa .q { color:var(--dim); font-size:14px; margin-bottom:4px; }
+  .qa .a { font-size:18px; line-height:1.35; }
+  label { display:block; margin:14px 0 5px; color:var(--dim); font-size:13px; }
+  input, select { width:100%; padding:12px; font-size:16px; background:#16171a; color:var(--fg); border:1px solid #2b2d33; border-radius:10px; }
+  input[type=checkbox] { width:auto; margin-right:8px; }
+  input[type=range] { padding:0; }
+  .note { color:var(--dim); font-size:12.5px; line-height:1.45; margin-top:6px; }
+  .row { display:flex; gap:10px; }
+  .row > * { flex:1; }
+  .saved { color:var(--accent); font-size:13px; margin-top:8px; min-height:18px; }
+  a { color:var(--think); }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <div id="dot"></div>
+    <div id="statusText">Not listening</div>
+    <button class="iconbtn" id="btnHistory">History</button>
+    <button class="iconbtn" id="btnSettings">Settings</button>
+  </header>
+  <main>
+    <div id="question"></div>
+    <div id="answer" class="placeholder">Tap Start, then read a question out loud.</div>
+  </main>
+  <footer><button id="main">Start</button></footer>
+</div>
+
+<div id="history"><div class="panelhead"><span>History</span><button class="iconbtn" id="closeHistory">Close</button></div>
+  <div class="panelbody" id="historyBody"></div></div>
+
+<div id="settings">
+  <div class="panelhead"><span>Settings</span><button class="iconbtn" id="closeSettings">Done</button></div>
+  <div class="panelbody">
+    <label>AI provider</label>
+    <select id="provider">
+      <option value="xai">xAI (Grok) — default</option>
+      <option value="openai">OpenAI</option>
+    </select>
+    <label>API key <span id="keyFor"></span></label>
+    <input id="apiKey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste key once — saved on this phone only">
+    <div class="note">Stored only in this browser's localStorage and sent only to the provider you pick. Get an xAI key at console.x.ai, or an OpenAI key at platform.openai.com/api-keys.</div>
+    <label>Model (optional override)</label>
+    <input id="model" autocapitalize="off" spellcheck="false" placeholder="">
+    <label>Listening engine</label>
+    <select id="engine">
+      <option value="cloud">Cloud speech-to-text — best for zero sound (recommended)</option>
+      <option value="browser">Browser speech recognition (free, may chime on Android)</option>
+    </select>
+    <div class="note">Cloud mode keeps one silent mic stream open and sends each question to your provider's speech-to-text with the same key. The browser engine uses the phone's built-in recognizer, which on some Android builds plays a start chime and on iOS can be flaky.</div>
+    <label>Subtitle size: <span id="sizeVal"></span></label>
+    <input id="size" type="range" min="22" max="64" step="2">
+    <label><input id="showQ" type="checkbox"> Show what I asked above the answer</label>
+    <div class="saved" id="saved"></div>
+    <div class="note"><b>Zero sound:</b> this page never plays audio, speech, beeps or vibration. Also put your phone on silent / vibrate off and turn down media volume so system chimes can't sound.</div>
+    <div class="row" style="margin-top:16px"><button class="iconbtn" id="clearHist">Clear history</button><button class="iconbtn" id="clearKey">Forget key</button></div>
+  </div>
+</div>
+
+<script>
+(() => {
+'use strict';
+const $ = id => document.getElementById(id);
+const SILENCE_MS = 1200;
+const STOP_PHRASES = ["i'm done","im done","i am done","we're done","we are done","stop listening","end session","that's all for now","that is all for now","i'm finished","i am finished"];
+const SYSTEM_PROMPT = "You are a silent captioning assistant. The user reads questions aloud and sees your reply as on-screen subtitles. Answer in 1-3 short sentences. Give the direct answer first, then at most one short clarifying detail. No markdown, no lists, no emoji, no preamble, no restating the question. If the transcript is garbled, give your best guess at the question and answer it briefly.";
+const DEFAULTS = { xai:{ url:'https://api.x.ai/v1/chat/completions', model:'grok-4.3', stt:'https://api.x.ai/v1/stt' },
+                   openai:{ url:'https://api.openai.com/v1/chat/completions', model:'gpt-4.1-mini', stt:'https://api.openai.com/v1/audio/transcriptions' } };
+
+// ---------- settings ----------
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('ss_' + k); return v === null ? d : v; } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem('ss_' + k, v); } catch (e) {} },
+  del(k) { try { localStorage.removeItem('ss_' + k); } catch (e) {} }
+};
+const cfg = () => {
+  const provider = store.get('provider', 'xai');
+  return { provider, key: store.get('key_' + provider, ''), model: store.get('model_' + provider, '') || DEFAULTS[provider].model,
+           engine: store.get('engine', 'cloud'), size: +store.get('size', 40), showQ: store.get('showQ', '1') === '1' };
+};
+
+// ---------- state / UI ----------
+let running = false, status = 'idle', history = [], ctx = [], llmAbort = null, wakeLock = null;
+const dot = $('dot'), statusText = $('statusText'), answerEl = $('answer'), questionEl = $('question');
+
+function setStatus(s, text) {
+  status = s; dot.className = ''; if (s !== 'idle') dot.classList.add(s);
+  statusText.textContent = text || ({ idle:'Not listening', listening:'Listening…', hearing:'Hearing you…', thinking:'Thinking…', error:'Error' })[s];
+}
+function fitAnswer(text) {
+  const base = cfg().size, n = text.length;
+  let px = base; if (n > 80) px = base * .85; if (n > 140) px = base * .72; if (n > 220) px = base * .6; if (n > 320) px = base * .5;
+  answerEl.style.fontSize = Math.max(16, Math.round(px)) + 'px';
+}
+function showAnswer(text, placeholder) {
+  answerEl.textContent = text; answerEl.classList.toggle('placeholder', !!placeholder);
+  fitAnswer(text); answerEl.scrollTop = answerEl.scrollHeight;
+}
+function showQuestion(t) { questionEl.textContent = cfg().showQ && t ? '“' + t + '”' : ''; }
+function showError(msg) { setStatus('error', msg); showAnswer(msg, true); }
+function renderHistory() {
+  const b = $('historyBody'); b.textContent = '';
+  if (!history.length) { b.textContent = 'Nothing yet.'; return; }
+  history.slice().reverse().forEach(h => {
+    const d = document.createElement('div'); d.className = 'qa';
+    const q = document.createElement('div'); q.className = 'q'; q.textContent = h.q;
+    const a = document.createElement('div'); a.className = 'a'; a.textContent = h.a;
+    d.append(q, a); b.append(d);
+  });
+}
+
+// ---------- question handling ----------
+function normalize(t) { return t.toLowerCase().replace(/[.,!?;:"]/g, ' ').replace(/[’]/g, "'").replace(/\s+/g, ' ').trim(); }
+function isStopPhrase(t) { const n = normalize(t); return STOP_PHRASES.some(p => n === p || n.endsWith(' ' + p) || n.startsWith(p + ' ') || n.includes(' ' + p + ' ')); }
+function cleanAnswer(s) { return s.replace(/\*\*|__|`|^#+\s*/gm, '').replace(/^\s*[-*]\s+/gm, ''); }
+
+async function handleQuestion(text) {
+  text = (text || '').trim();
+  if (!running || text.length < 2) { if (running) setStatus('listening'); return; }
+  if (isStopPhrase(text)) { stopAll('Stopped — you said you were done.'); return; }
+  if (llmAbort) llmAbort.abort();
+  const c = cfg();
+  if (!c.key) { openSettings(); showError('Add your API key in Settings.'); return; }
+  showQuestion(text); setStatus('thinking'); showAnswer('…', true);
+  const ctrl = new AbortController(); llmAbort = ctrl;
+  const msgs = [{ role:'system', content:SYSTEM_PROMPT }, ...ctx.slice(-8), { role:'user', content:text }];
+  let full = '';
+  try {
+    const body = { model:c.model, messages:msgs, stream:true, max_tokens:200 };
+    if (c.provider === 'xai' && /^grok-4\.3/.test(c.model)) body.reasoning_effort = 'none';
+    let res = await postChat(c, body, ctrl.signal);
+    if (res.status === 400 && body.reasoning_effort) { delete body.reasoning_effort; res = await postChat(c, body, ctrl.signal); }
+    if (res.status === 400 && c.provider === 'openai') { delete body.max_tokens; body.max_completion_tokens = 200; res = await postChat(c, body, ctrl.signal); }
+    if (!res.ok) throw new Error(await errText(res));
+    const reader = res.body.getReader(), dec = new TextDecoder(); let buf = '';
+    for (;;) {
+      const { value, done } = await reader.read(); if (done) break;
+      buf += dec.decode(value, { stream:true });
+      let i; while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+        if (!line.startsWith('data:')) continue;
+        const d = line.slice(5).trim(); if (d === '[DONE]') continue;
+        try { const j = JSON.parse(d); const t = j.choices && j.choices[0] && j.choices[0].delta && j.choices[0].delta.content;
+          if (t) { full += t; showAnswer(cleanAnswer(full)); if (status === 'thinking') setStatus('listening', 'Answering — still listening'); } } catch (e) {}
+      }
+    }
+    full = cleanAnswer(full).trim();
+    if (!full) throw new Error('Empty answer from model.');
+    ctx.push({ role:'user', content:text }, { role:'assistant', content:full }); if (ctx.length > 12) ctx = ctx.slice(-12);
+    history.push({ q:text, a:full });
+    if (llmAbort === ctrl) llmAbort = null;
+    if (running) setStatus('listening');
+  } catch (e) {
+    if (e.name === 'AbortError') return;
+    if (llmAbort === ctrl) llmAbort = null;
+    if (full) { showAnswer(cleanAnswer(full)); } else { showAnswer('⚠ ' + (e.message || e), true); }
+    if (running) setStatus('listening', 'Error on last question — still listening');
+  }
+}
+function postChat(c, body, signal) {
+  return fetch(DEFAULTS[c.provider].url, { method:'POST', signal, headers:{ 'Content-Type':'application/json', 'Authorization':'Bearer ' + c.key }, body:JSON.stringify(body) });
+}
+async function errText(res) {
+  let m = ''; try { const j = await res.json(); m = (j.error && (j.error.message || j.error)) || j.message || JSON.stringify(j); } catch (e) {}
+  if (res.status === 401) return 'API key rejected (401). Check Settings.';
+  if (res.status === 429) return 'Rate limit / no credits (429).';
+  return 'API error ' + res.status + (m ? ': ' + String(m).slice(0, 140) : '');
+}
+
+// ---------- engine A: cloud STT (MediaRecorder + local voice detection) ----------
+const cloud = {
+  stream:null, ac:null, an:null, rec:null, chunks:[], raf:0, speaking:false, speechMs:0, lastVoice:0, startedAt:0, noise:0.008, active:false, mime:'',
+  async start() {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    this.ac = new AC();   // created inside the tap gesture (iOS requirement)
+    this.stream = await navigator.mediaDevices.getUserMedia({ audio:{ echoCancellation:true, noiseSuppression:true, autoGainControl:true } });
+    if (this.ac.state === 'suspended') await this.ac.resume();
+    const src = this.ac.createMediaStreamSource(this.stream);   // analysis only; never connected to destination (no output)
+    this.an = this.ac.createAnalyser(); this.an.fftSize = 1024; src.connect(this.an);
+    const types = ['audio/webm;codecs=opus','audio/webm','audio/mp4','audio/ogg;codecs=opus'];
+    this.mime = types.find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || '';
+    this.active = true; this.newRecorder(); this.loop(); setStatus('listening');
+  },
+  newRecorder() {
+    this.chunks = []; this.speaking = false; this.speechMs = 0; this.startedAt = performance.now();
+    const rec = this.rec = new MediaRecorder(this.stream, this.mime ? { mimeType:this.mime } : undefined);
+    rec.ondataavailable = e => { if (e.data && e.data.size) this.chunks.push(e.data); };
+    rec.onstop = () => { const keep = rec._keep; const blob = new Blob(this.chunks, { type:rec.mimeType || this.mime || 'audio/webm' }); this.chunks = [];
+      if (keep && blob.size > 1500) this.transcribe(blob); };
+    rec.start(250);
+  },
+  cut(keep) {
+    const r = this.rec; if (!r || r.state === 'inactive') return; r._keep = keep; r.stop();
+    if (this.active) this.newRecorder();
+  },
+  loop() {
+    if (!this.active) return;
+    const a = new Float32Array(this.an.fftSize); this.an.getFloatTimeDomainData(a);
+    let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * a[i]; const rms = Math.sqrt(s / a.length);
+    const now = performance.now(), thr = Math.max(0.02, this.noise * 3.2);
+    if (rms > thr) {
+      if (!this.speaking) { this.speaking = true; if (status === 'listening' || status === 'thinking') setStatus(status === 'thinking' ? 'thinking' : 'hearing'); }
+      this.lastVoice = now; this.speechMs += 16;
+      if (status === 'listening') setStatus('hearing');
+    } else {
+      this.noise = this.noise * 0.98 + rms * 0.02;      // adapt to room noise
+      if (this.speaking && now - this.lastVoice > SILENCE_MS) {
+        const enough = this.speechMs > 350; this.cut(enough);
+        if (enough) setStatus('thinking', 'Transcribing…'); else if (running) setStatus('listening');
+      } else if (!this.speaking && now - this.startedAt > 20000) { this.cut(false); }  // recycle idle recorder
+    }
+    if (this.speaking && now - this.startedAt > 45000) this.cut(true);   // hard cap on very long utterances
+    this.raf = requestAnimationFrame(() => this.loop());
+  },
+  async transcribe(blob) {
+    const c = cfg();
+    try {
+      const fd = new FormData(); const ext = /mp4/.test(blob.type) ? 'mp4' : /ogg/.test(blob.type) ? 'ogg' : 'webm';
+      if (c.provider === 'xai') { fd.append('model', 'grok-voice-transcribe-2.0'); fd.append('language', 'en'); fd.append('format', 'true'); }
+      else { fd.append('model', 'gpt-4o-mini-transcribe'); fd.append('language', 'en'); }
+      fd.append('file', blob, 'q.' + ext);   // file must be last
+      const res = await fetch(DEFAULTS[c.provider].stt, { method:'POST', headers:{ 'Authorization':'Bearer ' + c.key }, body:fd });
+      if (!res.ok) throw new Error(await errText(res));
+      const j = await res.json(); const t = (j.text || '').trim();
+      if (!t || /^(you|thank you\.?|thanks for watching\.?|\.+)$/i.test(t)) { if (running && status !== 'thinking') setStatus('listening'); else if (running) setStatus('listening'); return; }
+      showQuestion(t); handleQuestion(t);
+    } catch (e) { if (running) { showAnswer('⚠ Speech-to-text failed: ' + (e.message || e), true); setStatus('listening', 'STT error — still listening'); } }
+  },
+  stop() {
+    this.active = false; cancelAnimationFrame(this.raf);
+    try { if (this.rec && this.rec.state !== 'inactive') { this.rec._keep = false; this.rec.stop(); } } catch (e) {}
+    if (this.stream) this.stream.getTracks().forEach(t => t.stop());
+    if (this.ac) try { this.ac.close(); } catch (e) {}
+    this.stream = this.ac = this.an = this.rec = null;
+  }
+};
+
+// ---------- engine B: browser SpeechRecognition ----------
+const browser = {
+  rec:null, active:false, finalText:'', interim:'', timer:0, errCount:0,
+  supported() { return !!(window.SpeechRecognition || window.webkitSpeechRecognition); },
+  start() {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    this.active = true; this.finalText = this.interim = '';
+    const r = this.rec = new SR(); r.lang = 'en-US'; r.continuous = true; r.interimResults = true; r.maxAlternatives = 1;
+    r.onstart = () => { if (running && status !== 'thinking') setStatus('listening'); };
+    r.onresult = ev => {
+      this.errCount = 0; let fin = '', interim = '';
+      for (let i = ev.resultIndex; i < ev.results.length; i++) { const t = ev.results[i][0].transcript; if (ev.results[i].isFinal) fin += t + ' '; else interim += t; }
+      this.finalText += fin; this.interim = interim;
+      const heard = (this.finalText + this.interim).trim();
+      if (heard) { setStatus('hearing'); showQuestion(heard); }
+      clearTimeout(this.timer); this.timer = setTimeout(() => this.commit(), SILENCE_MS);
+    };
+    r.onerror = e => {
+      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { this.active = false; stopAll('Microphone blocked. Allow mic access for this site, then tap Start.', true); return; }
+      this.errCount++; if (e.error !== 'no-speech' && e.error !== 'aborted') setStatus('listening', 'Mic hiccup (' + e.error + ') — retrying');
+    };
+    r.onend = () => { if (this.active && running) setTimeout(() => { if (this.active && running) { try { this.rec.start(); } catch (e) { this.start(); } } }, Math.min(2000, 150 * (this.errCount + 1))); };
+    try { r.start(); } catch (e) { showError('Could not start speech recognition: ' + e.message); }
+  },
+  commit() {
+    const t = (this.finalText + this.interim).trim(); this.finalText = this.interim = '';
+    if (!t) return; try { this.rec.abort(); } catch (e) {}   // fresh session per question keeps iOS/Chrome stable (onend auto-restarts)
+    handleQuestion(t);
+  },
+  stop() { this.active = false; clearTimeout(this.timer); try { this.rec && this.rec.abort(); } catch (e) {} this.rec = null; }
+};
+
+// ---------- start / stop ----------
+let engineInUse = null;
+async function startAll() {
+  const c = cfg();
+  if (!c.key) { openSettings(); showError('Paste your API key in Settings first.'); return; }
+  const canCloud = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
+  const canBrowser = browser.supported();
+  let eng = c.engine; if (eng === 'cloud' && !canCloud) eng = 'browser'; if (eng === 'browser' && !canBrowser) eng = 'cloud';
+  if (eng === 'cloud' && !canCloud) { showError('This browser can’t access the mic. Use Safari (iPhone) or Chrome (Android) over https.'); return; }
+  if (!window.isSecureContext) { showError('Mic needs https. Open the https:// link.'); return; }
+  running = true; engineInUse = eng; ctx = []; setMainButton(true); showAnswer('Listening — read your question.', true); showQuestion('');
+  try {
+    if (eng === 'cloud') await cloud.start(); else browser.start();
+    requestWake();
+  } catch (e) {
+    const msg = e && e.name === 'NotAllowedError' ? 'Microphone blocked. Allow mic access for this site in browser settings.' : 'Could not start mic: ' + (e.message || e);
+    stopAll(msg, true);
+  }
+}
+function stopAll(msg, isErr) {
+  running = false; if (llmAbort) { llmAbort.abort(); llmAbort = null; }
+  cloud.stop(); browser.stop(); releaseWake(); setMainButton(false);
+  if (isErr) showError(msg); else { setStatus('idle'); showAnswer(msg || 'Stopped. Tap Start to listen again.', true); }
+}
+function setMainButton(on) { const b = $('main'); b.textContent = on ? 'Stop' : 'Start'; b.classList.toggle('stop', on); }
+async function requestWake() { try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {} }
+function releaseWake() { try { wakeLock && wakeLock.release(); } catch (e) {} wakeLock = null; }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && running) requestWake(); });
+
+// ---------- panels ----------
+function openSettings() { loadSettings(); $('settings').classList.add('open'); }
+function loadSettings() {
+  const c = cfg(); $('provider').value = c.provider; $('apiKey').value = c.key; $('model').value = store.get('model_' + c.provider, '');
+  $('model').placeholder = DEFAULTS[c.provider].model; $('engine').value = c.engine; $('size').value = c.size; $('sizeVal').textContent = c.size + 'px';
+  $('showQ').checked = c.showQ; $('keyFor').textContent = '(' + (c.provider === 'xai' ? 'xAI' : 'OpenAI') + ')';
+}
+function flashSaved() { $('saved').textContent = 'Saved ✓'; setTimeout(() => $('saved').textContent = '', 1200); }
+$('provider').onchange = () => { store.set('provider', $('provider').value); loadSettings(); flashSaved(); };
+$('apiKey').oninput = () => { store.set('key_' + $('provider').value, $('apiKey').value.trim()); flashSaved(); };
+$('model').oninput = () => { store.set('model_' + $('provider').value, $('model').value.trim()); flashSaved(); };
+$('engine').onchange = () => { store.set('engine', $('engine').value); flashSaved(); };
+$('size').oninput = () => { store.set('size', $('size').value); $('sizeVal').textContent = $('size').value + 'px'; fitAnswer(answerEl.textContent); };
+$('showQ').onchange = () => { store.set('showQ', $('showQ').checked ? '1' : '0'); };
+$('clearKey').onclick = () => { store.del('key_' + $('provider').value); loadSettings(); };
+$('clearHist').onclick = () => { history = []; ctx = []; renderHistory(); };
+$('closeSettings').onclick = () => $('settings').classList.remove('open');
+$('btnSettings').onclick = openSettings;
+$('btnHistory').onclick = () => { renderHistory(); $('history').classList.add('open'); };
+$('closeHistory').onclick = () => $('history').classList.remove('open');
+$('main').onclick = () => running ? stopAll('Stopped. Tap Start to listen again.') : startAll();
+
+// first run: guide to settings
+loadSettings(); fitAnswer(answerEl.textContent);
+if (!cfg().key) { answerEl.textContent = 'First, tap Settings and paste your API key. Then tap Start.'; }
+if (!window.isSecureContext) showError('This page must be opened over https:// for mic access.');
+})();
+</script>
+</body>
+</html>
