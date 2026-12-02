@@ -5,7 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
 <meta name="theme-color" content="#000000">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<title>Silent Subtitles</title>
+<meta name="apple-mobile-web-app-title" content="Silent Subtitles">
+<title>Silent Subtitles v2</title>
+<!-- silent-subtitles v2 -->
 <style>
   :root { --bg:#000; --fg:#f4f4f4; --dim:#8a8f98; --accent:#4ade80; --think:#60a5fa; --hear:#fbbf24; --err:#f87171; }
   * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
@@ -21,6 +23,7 @@
   #dot.error { background:var(--err); }
   @keyframes pulse { 50% { opacity:.25; } }
   #statusText { color:var(--dim); font-size:14px; flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #ver { color:#555; font-size:11px; font-weight:700; letter-spacing:.06em; flex:none; }
   .iconbtn { background:none; border:1px solid #333; color:var(--dim); border-radius:10px; padding:7px 12px; font-size:14px; }
   main { flex:1; display:flex; flex-direction:column; justify-content:center; padding:8px 20px; min-height:0; }
   #question { color:var(--dim); font-size:16px; text-align:center; margin-bottom:14px; min-height:22px; font-style:italic; }
@@ -53,6 +56,7 @@
   <header>
     <div id="dot"></div>
     <div id="statusText">Not listening</div>
+    <span id="ver">v2</span>
     <button class="iconbtn" id="btnHistory">History</button>
     <button class="iconbtn" id="btnSettings">Settings</button>
   </header>
@@ -67,7 +71,7 @@
   <div class="panelbody" id="historyBody"></div></div>
 
 <div id="settings">
-  <div class="panelhead"><span>Settings</span><button class="iconbtn" id="closeSettings">Done</button></div>
+  <div class="panelhead"><span>Settings <span style="color:#555;font-weight:700;font-size:12px">v2</span></span><button class="iconbtn" id="closeSettings">Done</button></div>
   <div class="panelbody">
     <label>AI provider</label>
     <select id="provider">
@@ -81,10 +85,11 @@
     <input id="model" autocapitalize="off" spellcheck="false" placeholder="">
     <label>Listening engine</label>
     <select id="engine">
-      <option value="cloud">Cloud speech-to-text — best for zero sound (recommended)</option>
+      <option value="auto">Auto — iPhone uses Safari dictation, otherwise cloud WAV (recommended)</option>
+      <option value="cloud">Cloud speech-to-text (silent 16 kHz WAV, uses your API key)</option>
       <option value="browser">Browser speech recognition (free, may chime on Android)</option>
     </select>
-    <div class="note">Cloud mode keeps one silent mic stream open and sends each question to your provider's speech-to-text with the same key. The browser engine uses the phone's built-in recognizer, which on some Android builds plays a start chime and on iOS can be flaky.</div>
+    <div class="note">On iPhone, Auto tries Safari's built-in dictation first (iOS 14.5+, Dictation on in Settings → General → Keyboard). If that fails, it switches to cloud WAV and says why in the status line. Cloud mode records raw microphone PCM, encodes a WAV file, and sends it to your provider — it never uses iOS MediaRecorder mp4, which xAI cannot decode.</div>
     <label>Subtitle size: <span id="sizeVal"></span></label>
     <input id="size" type="range" min="22" max="64" step="2">
     <label><input id="showQ" type="checkbox"> Show what I asked above the answer</label>
@@ -98,11 +103,17 @@
 (() => {
 'use strict';
 const $ = id => document.getElementById(id);
+const APP_VERSION = 'v2';
 const SILENCE_MS = 1200;
+const TARGET_RATE = 16000;
 const STOP_PHRASES = ["i'm done","im done","i am done","we're done","we are done","stop listening","end session","that's all for now","that is all for now","i'm finished","i am finished"];
 const SYSTEM_PROMPT = "You are a silent captioning assistant. The user reads questions aloud and sees your reply as on-screen subtitles. Answer in 1-3 short sentences. Give the direct answer first, then at most one short clarifying detail. No markdown, no lists, no emoji, no preamble, no restating the question. If the transcript is garbled, give your best guess at the question and answer it briefly.";
 const DEFAULTS = { xai:{ url:'https://api.x.ai/v1/chat/completions', model:'grok-4.3', stt:'https://api.x.ai/v1/stt' },
                    openai:{ url:'https://api.openai.com/v1/chat/completions', model:'gpt-4.1-mini', stt:'https://api.openai.com/v1/audio/transcriptions' } };
+
+const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const canSR = () => !!(window.SpeechRecognition || window.webkitSpeechRecognition);
+const canCloud = () => !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && (window.AudioContext || window.webkitAudioContext));
 
 // ---------- settings ----------
 const store = {
@@ -110,15 +121,21 @@ const store = {
   set(k, v) { try { localStorage.setItem('ss_' + k, v); } catch (e) {} },
   del(k) { try { localStorage.removeItem('ss_' + k); } catch (e) {} }
 };
+// v1 defaulted to "cloud" (MediaRecorder). Move existing installs to Auto so iPhone tries dictation first.
+if (!store.get('v2_migrated', '')) {
+  if (store.get('engine', 'cloud') === 'cloud') store.set('engine', 'auto');
+  store.set('v2_migrated', '1');
+}
 const cfg = () => {
   const provider = store.get('provider', 'xai');
   return { provider, key: store.get('key_' + provider, ''), model: store.get('model_' + provider, '') || DEFAULTS[provider].model,
-           engine: store.get('engine', 'cloud'), size: +store.get('size', 40), showQ: store.get('showQ', '1') === '1' };
+           engine: store.get('engine', 'auto'), size: +store.get('size', 40), showQ: store.get('showQ', '1') === '1' };
 };
 
 // ---------- state / UI ----------
-let running = false, status = 'idle', history = [], ctx = [], llmAbort = null, wakeLock = null;
+let running = false, status = 'idle', history = [], ctx = [], llmAbort = null, wakeLock = null, sharedAC = null, engineInUse = null, fallbackReason = '';
 const dot = $('dot'), statusText = $('statusText'), answerEl = $('answer'), questionEl = $('question');
+$('ver').textContent = APP_VERSION;
 
 function setStatus(s, text) {
   status = s; dot.className = ''; if (s !== 'idle') dot.classList.add(s);
@@ -146,6 +163,44 @@ function renderHistory() {
   });
 }
 
+// ---------- WAV encoder (16 kHz mono 16-bit PCM) ----------
+function resampleTo16k(input, inRate) {
+  if (!inRate || Math.abs(inRate - TARGET_RATE) < 1) return input;
+  const outLen = Math.max(1, Math.round(input.length * TARGET_RATE / inRate));
+  const out = new Float32Array(outLen);
+  const ratio = inRate / TARGET_RATE;
+  for (let i = 0; i < outLen; i++) {
+    const x = i * ratio, i0 = Math.floor(x), i1 = Math.min(i0 + 1, input.length - 1), f = x - i0;
+    out[i] = input[i0] * (1 - f) + input[i1] * f;
+  }
+  return out;
+}
+function encodeWav16k(float32, inRate) {
+  const data = resampleTo16k(float32, inRate);
+  const n = data.length;
+  const buf = new ArrayBuffer(44 + n * 2);
+  const v = new DataView(buf);
+  const wstr = (off, s) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
+  wstr(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true);
+  wstr(8, 'WAVE'); wstr(12, 'fmt ');
+  v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true);   // PCM
+  v.setUint16(22, 1, true);   // mono
+  v.setUint32(24, TARGET_RATE, true);
+  v.setUint32(28, TARGET_RATE * 2, true);
+  v.setUint16(32, 2, true);
+  v.setUint16(34, 16, true);
+  wstr(36, 'data'); v.setUint32(40, n * 2, true);
+  for (let i = 0, p = 44; i < n; i++, p += 2) {
+    const s = Math.max(-1, Math.min(1, data[i]));
+    v.setInt16(p, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+  }
+  return new Blob([buf], { type: 'audio/wav' });
+}
+// Expose for tests
+window.__ssEncodeWav16k = encodeWav16k;
+window.__ssVersion = APP_VERSION;
+
 // ---------- question handling ----------
 function normalize(t) { return t.toLowerCase().replace(/[.,!?;:"]/g, ' ').replace(/[’]/g, "'").replace(/\s+/g, ' ').trim(); }
 function isStopPhrase(t) { const n = normalize(t); return STOP_PHRASES.some(p => n === p || n.endsWith(' ' + p) || n.startsWith(p + ' ') || n.includes(' ' + p + ' ')); }
@@ -153,7 +208,7 @@ function cleanAnswer(s) { return s.replace(/\*\*|__|`|^#+\s*/gm, '').replace(/^\
 
 async function handleQuestion(text) {
   text = (text || '').trim();
-  if (!running || text.length < 2) { if (running) setStatus('listening'); return; }
+  if (!running || text.length < 2) { if (running && status !== 'thinking') setStatus('listening'); return; }
   if (isStopPhrase(text)) { stopAll('Stopped — you said you were done.'); return; }
   if (llmAbort) llmAbort.abort();
   const c = cfg();
@@ -177,8 +232,11 @@ async function handleQuestion(text) {
         const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
         if (!line.startsWith('data:')) continue;
         const d = line.slice(5).trim(); if (d === '[DONE]') continue;
-        try { const j = JSON.parse(d); const t = j.choices && j.choices[0] && j.choices[0].delta && j.choices[0].delta.content;
-          if (t) { full += t; showAnswer(cleanAnswer(full)); if (status === 'thinking') setStatus('listening', 'Answering — still listening'); } } catch (e) {}
+        try {
+          const j = JSON.parse(d);
+          const t = j.choices && j.choices[0] && j.choices[0].delta && j.choices[0].delta.content;
+          if (t) { full += t; showAnswer(cleanAnswer(full)); if (status === 'thinking') setStatus('listening', 'Answering — still listening'); }
+        } catch (e) {}
       }
     }
     full = cleanAnswer(full).trim();
@@ -190,7 +248,8 @@ async function handleQuestion(text) {
   } catch (e) {
     if (e.name === 'AbortError') return;
     if (llmAbort === ctrl) llmAbort = null;
-    if (full) { showAnswer(cleanAnswer(full)); } else { showAnswer('⚠ ' + (e.message || e), true); }
+    if (full) showAnswer(cleanAnswer(full));
+    else showAnswer('⚠ ' + (e.message || e), true);
     if (running) setStatus('listening', 'Error on last question — still listening');
   }
 }
@@ -198,146 +257,352 @@ function postChat(c, body, signal) {
   return fetch(DEFAULTS[c.provider].url, { method:'POST', signal, headers:{ 'Content-Type':'application/json', 'Authorization':'Bearer ' + c.key }, body:JSON.stringify(body) });
 }
 async function errText(res) {
-  let m = ''; try { const j = await res.json(); m = (j.error && (j.error.message || j.error)) || j.message || JSON.stringify(j); } catch (e) {}
+  let m = '';
+  try { const j = await res.json(); m = (j.error && (j.error.message || j.error)) || j.message || JSON.stringify(j); } catch (e) {}
   if (res.status === 401) return 'API key rejected (401). Check Settings.';
   if (res.status === 429) return 'Rate limit / no credits (429).';
-  return 'API error ' + res.status + (m ? ': ' + String(m).slice(0, 140) : '');
+  return 'API error ' + res.status + (m ? ': ' + String(m).replace(/\s+/g, ' ').slice(0, 140) : '');
 }
 
-// ---------- engine A: cloud STT (MediaRecorder + local voice detection) ----------
+// ---------- AudioContext (created/resumed on the Start tap — iOS requirement) ----------
+async function ensureAudioContext() {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) throw new Error('This browser has no AudioContext.');
+  if (!sharedAC || sharedAC.state === 'closed') sharedAC = new AC();
+  if (sharedAC.state === 'suspended') await sharedAC.resume();
+  return sharedAC;
+}
+async function releaseAudioContext() {
+  if (!sharedAC) return;
+  try { if (sharedAC.state !== 'closed') await sharedAC.close(); } catch (e) {}
+  sharedAC = null;
+}
+
+// ---------- engine A: cloud STT via raw PCM → 16 kHz WAV (no MediaRecorder) ----------
+const WORKLET_SRC = 'class SSCap extends AudioWorkletProcessor{constructor(){super();this._b=new Float32Array(2048);this._n=0;}process(inputs){const ch=inputs[0]&&inputs[0][0];if(!ch)return true;const b=this._b;let n=this._n;for(let i=0;i<ch.length;i++){b[n++]=ch[i];if(n>=b.length){this.port.postMessage(b.slice(0));n=0;}}this._n=n;return true;}}registerProcessor("ss-cap",SSCap);';
+
 const cloud = {
-  stream:null, ac:null, an:null, rec:null, chunks:[], raf:0, speaking:false, speechMs:0, lastVoice:0, startedAt:0, noise:0.008, active:false, mime:'',
-  async start() {
-    const AC = window.AudioContext || window.webkitAudioContext;
-    this.ac = new AC();   // created inside the tap gesture (iOS requirement)
-    this.stream = await navigator.mediaDevices.getUserMedia({ audio:{ echoCancellation:true, noiseSuppression:true, autoGainControl:true } });
+  stream:null, ac:null, src:null, gain:null, workletNode:null, processor:null,
+  active:false, speaking:false, speechMs:0, lastVoice:0, noise:0.008,
+  chunks:[], preroll:[], prerollSamples:0, busy:false, pending:null,
+  sttErrors:0, lastSttErr:0, workletUrl:null,
+
+  async start(ac, statusMsg) {
+    this.ac = ac;
     if (this.ac.state === 'suspended') await this.ac.resume();
-    const src = this.ac.createMediaStreamSource(this.stream);   // analysis only; never connected to destination (no output)
-    this.an = this.ac.createAnalyser(); this.an.fftSize = 1024; src.connect(this.an);
-    const types = ['audio/webm;codecs=opus','audio/webm','audio/mp4','audio/ogg;codecs=opus'];
-    this.mime = types.find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || '';
-    this.active = true; this.newRecorder(); this.loop(); setStatus('listening');
-  },
-  newRecorder() {
-    this.chunks = []; this.speaking = false; this.speechMs = 0; this.startedAt = performance.now();
-    const rec = this.rec = new MediaRecorder(this.stream, this.mime ? { mimeType:this.mime } : undefined);
-    rec.ondataavailable = e => { if (e.data && e.data.size) this.chunks.push(e.data); };
-    rec.onstop = () => { const keep = rec._keep; const blob = new Blob(this.chunks, { type:rec.mimeType || this.mime || 'audio/webm' }); this.chunks = [];
-      if (keep && blob.size > 1500) this.transcribe(blob); };
-    rec.start(250);
-  },
-  cut(keep) {
-    const r = this.rec; if (!r || r.state === 'inactive') return; r._keep = keep; r.stop();
-    if (this.active) this.newRecorder();
-  },
-  loop() {
-    if (!this.active) return;
-    const a = new Float32Array(this.an.fftSize); this.an.getFloatTimeDomainData(a);
-    let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * a[i]; const rms = Math.sqrt(s / a.length);
-    const now = performance.now(), thr = Math.max(0.02, this.noise * 3.2);
-    if (rms > thr) {
-      if (!this.speaking) { this.speaking = true; if (status === 'listening' || status === 'thinking') setStatus(status === 'thinking' ? 'thinking' : 'hearing'); }
-      this.lastVoice = now; this.speechMs += 16;
-      if (status === 'listening') setStatus('hearing');
-    } else {
-      this.noise = this.noise * 0.98 + rms * 0.02;      // adapt to room noise
-      if (this.speaking && now - this.lastVoice > SILENCE_MS) {
-        const enough = this.speechMs > 350; this.cut(enough);
-        if (enough) setStatus('thinking', 'Transcribing…'); else if (running) setStatus('listening');
-      } else if (!this.speaking && now - this.startedAt > 20000) { this.cut(false); }  // recycle idle recorder
+    this.stream = await navigator.mediaDevices.getUserMedia({ audio:{ echoCancellation:true, noiseSuppression:true, autoGainControl:true, channelCount:1 } });
+    this.src = this.ac.createMediaStreamSource(this.stream);
+    this.gain = this.ac.createGain();
+    this.gain.gain.value = 0;   // if we must connect to destination, stay silent
+    let ok = false;
+    if (this.ac.audioWorklet) {
+      try { await this.startWorklet(); ok = true; } catch (e) { ok = false; }
     }
-    if (this.speaking && now - this.startedAt > 45000) this.cut(true);   // hard cap on very long utterances
-    this.raf = requestAnimationFrame(() => this.loop());
+    if (!ok) this.startScriptProcessor();
+    this.gain.connect(this.ac.destination);
+    this.active = true; this.busy = false; this.pending = null;
+    this.resetBuf();
+    setStatus('listening', statusMsg || 'Listening…');
   },
+
+  async startWorklet() {
+    this.workletUrl = URL.createObjectURL(new Blob([WORKLET_SRC], { type:'application/javascript' }));
+    try { await this.ac.audioWorklet.addModule(this.workletUrl); }
+    finally { try { URL.revokeObjectURL(this.workletUrl); } catch (e) {} this.workletUrl = null; }
+    this.workletNode = new AudioWorkletNode(this.ac, 'ss-cap');
+    this.workletNode.port.onmessage = ev => this.onSamples(ev.data);
+    this.src.connect(this.workletNode);
+    this.workletNode.connect(this.gain);
+  },
+
+  startScriptProcessor() {
+    const size = 2048;
+    this.processor = this.ac.createScriptProcessor(size, 1, 1);
+    this.processor.onaudioprocess = ev => {
+      const input = ev.inputBuffer.getChannelData(0);
+      this.onSamples(new Float32Array(input));
+      ev.outputBuffer.getChannelData(0).fill(0);
+    };
+    this.src.connect(this.processor);
+    this.processor.connect(this.gain);
+  },
+
+  resetBuf() {
+    this.speaking = false; this.speechMs = 0; this.lastVoice = 0;
+    this.chunks = []; this.preroll = []; this.prerollSamples = 0; this.noise = 0.008;
+  },
+
+  onSamples(buf) {
+    if (!this.active || !buf || !buf.length) return;
+    let sum = 0; for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+    const rms = Math.sqrt(sum / buf.length);
+    const now = performance.now();
+    const rate = this.ac.sampleRate || 44100;
+    const dt = buf.length / rate * 1000;
+    const thr = Math.max(0.015, this.noise * 3.5);
+
+    if (rms > thr) {
+      if (!this.speaking) {
+        this.speaking = true; this.speechMs = 0;
+        this.chunks = this.preroll; this.preroll = []; this.prerollSamples = 0;
+        if (status !== 'thinking') setStatus('hearing');
+      }
+      this.chunks.push(buf);
+      this.lastVoice = now;
+      this.speechMs += dt;
+    } else {
+      this.noise = this.noise * 0.98 + rms * 0.02;
+      if (this.speaking) {
+        this.chunks.push(buf);
+        if (now - this.lastVoice > SILENCE_MS) {
+          const enough = this.speechMs > 350;
+          const samples = this.flatten(this.chunks);
+          this.speaking = false; this.chunks = []; this.preroll = []; this.prerollSamples = 0;
+          if (enough) this.cut(samples);
+          else if (running && status !== 'thinking') setStatus('listening');
+        }
+      } else {
+        this.preroll.push(buf);
+        this.prerollSamples += buf.length;
+        const maxPre = Math.floor(rate * 0.3);
+        while (this.prerollSamples > maxPre && this.preroll.length) {
+          this.prerollSamples -= this.preroll.shift().length;
+        }
+      }
+    }
+    if (this.speaking && this.speechMs > 45000) {
+      const samples = this.flatten(this.chunks);
+      this.speaking = false; this.chunks = []; this.cut(samples);
+    }
+  },
+
+  flatten(arr) {
+    let n = 0; for (let i = 0; i < arr.length; i++) n += arr[i].length;
+    const out = new Float32Array(n); let o = 0;
+    for (let i = 0; i < arr.length; i++) { out.set(arr[i], o); o += arr[i].length; }
+    return out;
+  },
+
+  cut(samples) {
+    if (!samples || samples.length < TARGET_RATE * 0.2) {
+      if (running && status !== 'thinking') setStatus('listening');
+      return;
+    }
+    if (this.busy) { this.pending = samples; return; }
+    const wav = encodeWav16k(samples, this.ac.sampleRate || 44100);
+    if (wav.size < 1000) { if (running && status !== 'thinking') setStatus('listening'); return; }
+    if (status !== 'thinking') setStatus('thinking', 'Transcribing…');
+    this.transcribe(wav);
+  },
+
   async transcribe(blob) {
+    this.busy = true;
     const c = cfg();
     try {
-      const fd = new FormData(); const ext = /mp4/.test(blob.type) ? 'mp4' : /ogg/.test(blob.type) ? 'ogg' : 'webm';
+      const fd = new FormData();
+      // Container format (WAV) is auto-detected — do not send audio_format. file must be last.
       if (c.provider === 'xai') { fd.append('model', 'grok-voice-transcribe-2.0'); fd.append('language', 'en'); fd.append('format', 'true'); }
       else { fd.append('model', 'gpt-4o-mini-transcribe'); fd.append('language', 'en'); }
-      fd.append('file', blob, 'q.' + ext);   // file must be last
+      fd.append('file', blob, 'question.wav');
       const res = await fetch(DEFAULTS[c.provider].stt, { method:'POST', headers:{ 'Authorization':'Bearer ' + c.key }, body:fd });
       if (!res.ok) throw new Error(await errText(res));
-      const j = await res.json(); const t = (j.text || '').trim();
-      if (!t || /^(you|thank you\.?|thanks for watching\.?|\.+)$/i.test(t)) { if (running && status !== 'thinking') setStatus('listening'); else if (running) setStatus('listening'); return; }
-      showQuestion(t); handleQuestion(t);
-    } catch (e) { if (running) { showAnswer('⚠ Speech-to-text failed: ' + (e.message || e), true); setStatus('listening', 'STT error — still listening'); } }
+      const j = await res.json();
+      const t = (j.text || '').trim();
+      this.sttErrors = 0;
+      if (t && !/^(you|thank you\.?|thanks for watching\.?|\.+)$/i.test(t)) {
+        showQuestion(t);
+        handleQuestion(t);
+      } else if (running && status !== 'thinking') {
+        setStatus('listening');
+      }
+    } catch (e) {
+      this.reportSttError(e);
+    } finally {
+      this.busy = false;
+      if (this.pending && this.active) { const p = this.pending; this.pending = null; this.cut(p); }
+    }
   },
+
+  reportSttError(e) {
+    if (!running) return;
+    this.sttErrors++;
+    const now = Date.now();
+    const msg = 'Speech-to-text failed: ' + (e && e.message ? e.message : e);
+    // Don't spam the big subtitle on repeated failures — keep listening.
+    if (this.sttErrors === 1 || now - this.lastSttErr > 8000) {
+      this.lastSttErr = now;
+      const short = msg.length > 160 ? msg.slice(0, 157) + '…' : msg;
+      showAnswer('⚠ ' + short, true);
+    }
+    setStatus('listening', 'STT error — still listening');
+  },
+
   stop() {
-    this.active = false; cancelAnimationFrame(this.raf);
-    try { if (this.rec && this.rec.state !== 'inactive') { this.rec._keep = false; this.rec.stop(); } } catch (e) {}
+    this.active = false; this.pending = null; this.busy = false;
+    this.resetBuf();
+    try { if (this.src) this.src.disconnect(); } catch (e) {}
+    try { if (this.workletNode) this.workletNode.disconnect(); } catch (e) {}
+    try { if (this.processor) { this.processor.onaudioprocess = null; this.processor.disconnect(); } } catch (e) {}
+    try { if (this.gain) this.gain.disconnect(); } catch (e) {}
     if (this.stream) this.stream.getTracks().forEach(t => t.stop());
-    if (this.ac) try { this.ac.close(); } catch (e) {}
-    this.stream = this.ac = this.an = this.rec = null;
+    this.stream = this.src = this.gain = this.workletNode = this.processor = this.ac = null;
   }
 };
 
 // ---------- engine B: browser SpeechRecognition ----------
 const browser = {
-  rec:null, active:false, finalText:'', interim:'', timer:0, errCount:0,
-  supported() { return !!(window.SpeechRecognition || window.webkitSpeechRecognition); },
-  start() {
+  rec:null, active:false, finalText:'', interim:'', timer:0, errCount:0, fallbackTried:false,
+
+  supported: canSR,
+
+  start(statusMsg) {
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-    this.active = true; this.finalText = this.interim = '';
-    const r = this.rec = new SR(); r.lang = 'en-US'; r.continuous = true; r.interimResults = true; r.maxAlternatives = 1;
-    r.onstart = () => { if (running && status !== 'thinking') setStatus('listening'); };
+    this.active = true; this.finalText = this.interim = ''; this.errCount = 0; this.fallbackTried = false;
+    const r = this.rec = new SR();
+    r.lang = 'en-US'; r.continuous = true; r.interimResults = true; r.maxAlternatives = 1;
+    r.onstart = () => { if (running && status !== 'thinking') setStatus('listening', statusMsg || 'Listening…'); statusMsg = ''; };
     r.onresult = ev => {
-      this.errCount = 0; let fin = '', interim = '';
-      for (let i = ev.resultIndex; i < ev.results.length; i++) { const t = ev.results[i][0].transcript; if (ev.results[i].isFinal) fin += t + ' '; else interim += t; }
+      this.errCount = 0;
+      let fin = '', interim = '';
+      for (let i = ev.resultIndex; i < ev.results.length; i++) {
+        const t = ev.results[i][0].transcript;
+        if (ev.results[i].isFinal) fin += t + ' '; else interim += t;
+      }
       this.finalText += fin; this.interim = interim;
       const heard = (this.finalText + this.interim).trim();
       if (heard) { setStatus('hearing'); showQuestion(heard); }
       clearTimeout(this.timer); this.timer = setTimeout(() => this.commit(), SILENCE_MS);
     };
     r.onerror = e => {
-      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { this.active = false; stopAll('Microphone blocked. Allow mic access for this site, then tap Start.', true); return; }
-      this.errCount++; if (e.error !== 'no-speech' && e.error !== 'aborted') setStatus('listening', 'Mic hiccup (' + e.error + ') — retrying');
+      const err = (e && e.error) || 'error';
+      if (err === 'not-allowed' || err === 'service-not-allowed') {
+        this.active = false;
+        // service-not-allowed often means iOS Dictation is off — cloud WAV can still work.
+        // not-allowed is usually a mic-permission denial; try cloud once, it will fail clearly if the mic is blocked.
+        fallbackToCloud(err === 'not-allowed' ? 'mic permission denied for dictation' : 'dictation not allowed (turn on Dictation in iOS Settings → General → Keyboard)');
+        return;
+      }
+      if (err === 'no-speech' || err === 'aborted') return;
+      this.errCount++;
+      if (this.errCount >= 3) fallbackToCloud('repeated dictation error: ' + err);
+      else if (running) setStatus('listening', 'Mic hiccup (' + err + ') — retrying');
     };
-    r.onend = () => { if (this.active && running) setTimeout(() => { if (this.active && running) { try { this.rec.start(); } catch (e) { this.start(); } } }, Math.min(2000, 150 * (this.errCount + 1))); };
-    try { r.start(); } catch (e) { showError('Could not start speech recognition: ' + e.message); }
+    r.onend = () => {
+      if (this.active && running) {
+        setTimeout(() => {
+          if (this.active && running) {
+            try { this.rec.start(); }
+            catch (e) { fallbackToCloud('could not restart dictation: ' + (e.message || e)); }
+          }
+        }, Math.min(2000, 150 * (this.errCount + 1)));
+      }
+    };
+    try { r.start(); setStatus('listening', statusMsg || 'Listening…'); }
+    catch (e) { this.active = false; fallbackToCloud('could not start Safari dictation: ' + (e.message || e)); }
   },
+
   commit() {
     const t = (this.finalText + this.interim).trim(); this.finalText = this.interim = '';
-    if (!t) return; try { this.rec.abort(); } catch (e) {}   // fresh session per question keeps iOS/Chrome stable (onend auto-restarts)
+    if (!t) return;
+    try { this.rec.abort(); } catch (e) {}
     handleQuestion(t);
   },
+
   stop() { this.active = false; clearTimeout(this.timer); try { this.rec && this.rec.abort(); } catch (e) {} this.rec = null; }
 };
 
-// ---------- start / stop ----------
-let engineInUse = null;
+// ---------- start / stop / engine choice ----------
+async function fallbackToCloud(reason) {
+  if (!running || engineInUse === 'cloud' || browser.fallbackTried) return;
+  browser.fallbackTried = true;
+  fallbackReason = reason;
+  browser.stop();
+  if (!canCloud()) { stopAll('Safari dictation failed (' + reason + ') and cloud WAV is unavailable.', true); return; }
+  engineInUse = 'cloud';
+  const msg = 'Safari dictation failed (' + reason + ') — using cloud WAV';
+  setStatus('listening', msg);
+  try {
+    const ac = await ensureAudioContext();
+    await cloud.start(ac, msg);
+  } catch (e) {
+    const m = e && e.name === 'NotAllowedError' ? 'Microphone blocked. Allow mic access for this site, then tap Start.' : 'Cloud WAV fallback failed: ' + (e.message || e);
+    stopAll(m, true);
+  }
+}
+
 async function startAll() {
   const c = cfg();
   if (!c.key) { openSettings(); showError('Paste your API key in Settings first.'); return; }
-  const canCloud = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
-  const canBrowser = browser.supported();
-  let eng = c.engine; if (eng === 'cloud' && !canCloud) eng = 'browser'; if (eng === 'browser' && !canBrowser) eng = 'cloud';
-  if (eng === 'cloud' && !canCloud) { showError('This browser can’t access the mic. Use Safari (iPhone) or Chrome (Android) over https.'); return; }
   if (!window.isSecureContext) { showError('Mic needs https. Open the https:// link.'); return; }
-  running = true; engineInUse = eng; ctx = []; setMainButton(true); showAnswer('Listening — read your question.', true); showQuestion('');
+
+  // Resume/create AudioContext inside the tap gesture so iOS will allow it later if we fall back.
+  try { await ensureAudioContext(); } catch (e) {}
+
+  let eng = c.engine;
+  fallbackReason = '';
+  if (eng !== 'cloud' && eng !== 'browser') eng = 'auto';
+
+  if (eng === 'auto') {
+    if (isIOS && canSR()) { eng = 'browser'; fallbackReason = ''; }
+    else if (canCloud()) { eng = 'cloud'; fallbackReason = isIOS ? 'Safari dictation is not available on this browser' : 'Auto chose cloud WAV (not iPhone Safari)'; }
+    else if (canSR()) { eng = 'browser'; fallbackReason = 'cloud WAV unavailable, using browser dictation'; }
+  }
+
+  if (eng === 'browser' && !canSR()) {
+    fallbackReason = 'webkitSpeechRecognition is not in this browser';
+    eng = 'cloud';
+  }
+  if (eng === 'cloud' && !canCloud()) {
+    if (canSR()) { fallbackReason = 'cloud WAV unavailable, using browser dictation'; eng = 'browser'; }
+    else { showError('This browser can’t access the mic. Use Safari (iPhone) or Chrome (Android) over https.'); return; }
+  }
+
+  running = true; engineInUse = eng; ctx = []; setMainButton(true);
+  showAnswer('Listening — read your question.', true); showQuestion('');
+
+  let listenMsg = 'Listening…';
+  if (eng === 'browser' && isIOS) listenMsg = 'Listening (Safari dictation)…';
+  else if (eng === 'cloud') listenMsg = fallbackReason ? fallbackReason + ' — listening on cloud WAV' : 'Listening (cloud WAV)…';
+
   try {
-    if (eng === 'cloud') await cloud.start(); else browser.start();
+    if (eng === 'cloud') await cloud.start(sharedAC || await ensureAudioContext(), listenMsg);
+    else browser.start(listenMsg);
     requestWake();
   } catch (e) {
+    if (eng === 'browser') { await fallbackToCloud('start failed: ' + (e.message || e)); return; }
     const msg = e && e.name === 'NotAllowedError' ? 'Microphone blocked. Allow mic access for this site in browser settings.' : 'Could not start mic: ' + (e.message || e);
     stopAll(msg, true);
   }
 }
+
 function stopAll(msg, isErr) {
-  running = false; if (llmAbort) { llmAbort.abort(); llmAbort = null; }
-  cloud.stop(); browser.stop(); releaseWake(); setMainButton(false);
+  running = false;
+  if (llmAbort) { llmAbort.abort(); llmAbort = null; }
+  cloud.stop(); browser.stop();
+  releaseAudioContext();
+  releaseWake();
+  setMainButton(false);
   if (isErr) showError(msg); else { setStatus('idle'); showAnswer(msg || 'Stopped. Tap Start to listen again.', true); }
 }
 function setMainButton(on) { const b = $('main'); b.textContent = on ? 'Stop' : 'Start'; b.classList.toggle('stop', on); }
 async function requestWake() { try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {} }
 function releaseWake() { try { wakeLock && wakeLock.release(); } catch (e) {} wakeLock = null; }
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && running) requestWake(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && running) {
+    requestWake();
+    if (sharedAC && sharedAC.state === 'suspended') sharedAC.resume().catch(() => {});
+  }
+});
 
 // ---------- panels ----------
 function openSettings() { loadSettings(); $('settings').classList.add('open'); }
 function loadSettings() {
-  const c = cfg(); $('provider').value = c.provider; $('apiKey').value = c.key; $('model').value = store.get('model_' + c.provider, '');
-  $('model').placeholder = DEFAULTS[c.provider].model; $('engine').value = c.engine; $('size').value = c.size; $('sizeVal').textContent = c.size + 'px';
+  const c = cfg();
+  $('provider').value = c.provider; $('apiKey').value = c.key; $('model').value = store.get('model_' + c.provider, '');
+  $('model').placeholder = DEFAULTS[c.provider].model;
+  const eng = c.engine;
+  $('engine').value = (eng === 'cloud' || eng === 'browser' || eng === 'auto') ? eng : 'auto';
+  $('size').value = c.size; $('sizeVal').textContent = c.size + 'px';
   $('showQ').checked = c.showQ; $('keyFor').textContent = '(' + (c.provider === 'xai' ? 'xAI' : 'OpenAI') + ')';
 }
 function flashSaved() { $('saved').textContent = 'Saved ✓'; setTimeout(() => $('saved').textContent = '', 1200); }
@@ -355,7 +620,6 @@ $('btnHistory').onclick = () => { renderHistory(); $('history').classList.add('o
 $('closeHistory').onclick = () => $('history').classList.remove('open');
 $('main').onclick = () => running ? stopAll('Stopped. Tap Start to listen again.') : startAll();
 
-// first run: guide to settings
 loadSettings(); fitAnswer(answerEl.textContent);
 if (!cfg().key) { answerEl.textContent = 'First, tap Settings and paste your API key. Then tap Start.'; }
 if (!window.isSecureContext) showError('This page must be opened over https:// for mic access.');
