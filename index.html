@@ -6,8 +6,8 @@
 <meta name="theme-color" content="#000000">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Silent Subtitles">
-<title>Silent Subtitles v2</title>
-<!-- silent-subtitles v2 -->
+<title>Silent Subtitles v3</title>
+<!-- silent-subtitles v3 -->
 <style>
   :root { --bg:#000; --fg:#f4f4f4; --dim:#8a8f98; --accent:#4ade80; --think:#60a5fa; --hear:#fbbf24; --err:#f87171; }
   * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
@@ -27,8 +27,10 @@
   .iconbtn { background:none; border:1px solid #333; color:var(--dim); border-radius:10px; padding:7px 12px; font-size:14px; }
   main { flex:1; display:flex; flex-direction:column; justify-content:center; padding:8px 20px; min-height:0; }
   #question { color:var(--dim); font-size:16px; text-align:center; margin-bottom:14px; min-height:22px; font-style:italic; }
-  #answer { text-align:center; font-weight:600; line-height:1.28; overflow-y:auto; max-height:100%; word-wrap:break-word; }
-  #answer.placeholder { color:#555; font-weight:400; }
+  #answer { text-align:center; overflow-y:auto; max-height:100%; word-wrap:break-word; }
+  #answerMain { font-weight:700; line-height:1.22; white-space:pre-wrap; }
+  #answerWhy { color:var(--dim); font-weight:400; font-size:18px; line-height:1.4; margin-top:14px; }
+  #answer.placeholder #answerMain { color:#555; font-weight:400; }
   footer { padding:12px 16px 18px; }
   #main { width:100%; padding:18px; font-size:20px; font-weight:700; border:none; border-radius:16px; background:var(--accent); color:#04210f; }
   #main.stop { background:#ef4444; color:#fff; }
@@ -56,13 +58,13 @@
   <header>
     <div id="dot"></div>
     <div id="statusText">Not listening</div>
-    <span id="ver">v2</span>
+    <span id="ver">v3</span>
     <button class="iconbtn" id="btnHistory">History</button>
     <button class="iconbtn" id="btnSettings">Settings</button>
   </header>
   <main>
     <div id="question"></div>
-    <div id="answer" class="placeholder">Tap Start, then read a question out loud.</div>
+    <div id="answer" class="placeholder"><div id="answerMain">Tap Start, then read an EMS question out loud.</div><div id="answerWhy" hidden></div></div>
   </main>
   <footer><button id="main">Start</button></footer>
 </div>
@@ -71,7 +73,7 @@
   <div class="panelbody" id="historyBody"></div></div>
 
 <div id="settings">
-  <div class="panelhead"><span>Settings <span style="color:#555;font-weight:700;font-size:12px">v2</span></span><button class="iconbtn" id="closeSettings">Done</button></div>
+  <div class="panelhead"><span>Settings <span style="color:#555;font-weight:700;font-size:12px">v3</span></span><button class="iconbtn" id="closeSettings">Done</button></div>
   <div class="panelbody">
     <label>AI provider</label>
     <select id="provider">
@@ -90,6 +92,11 @@
       <option value="browser">Browser speech recognition (free, may chime on Android)</option>
     </select>
     <div class="note">On iPhone, Auto tries Safari's built-in dictation first (iOS 14.5+, Dictation on in Settings → General → Keyboard). If that fails, it switches to cloud WAV and says why in the status line. Cloud mode records raw microphone PCM, encodes a WAV file, and sends it to your provider — it never uses iOS MediaRecorder mp4, which xAI cannot decode.</div>
+    <label><input id="study" type="checkbox"> Study mode — show a short “why” under the answer</label>
+    <div class="note">When this is off, you only see the letter and choice (or the match lines).</div>
+    <label>Pause before answering: <span id="silenceVal"></span></label>
+    <input id="silence" type="range" min="15" max="40" step="1">
+    <div class="note">Wait this long after you stop talking (default 2.5 seconds) so a pause between the question and A-B-C-D is not treated as the end. If the options arrive a moment later, they are added on.</div>
     <label>Subtitle size: <span id="sizeVal"></span></label>
     <input id="size" type="range" min="22" max="64" step="2">
     <label><input id="showQ" type="checkbox"> Show what I asked above the answer</label>
@@ -103,11 +110,15 @@
 (() => {
 'use strict';
 const $ = id => document.getElementById(id);
-const APP_VERSION = 'v2';
-const SILENCE_MS = 1200;
+const APP_VERSION = 'v3';
 const TARGET_RATE = 16000;
 const STOP_PHRASES = ["i'm done","im done","i am done","we're done","we are done","stop listening","end session","that's all for now","that is all for now","i'm finished","i am finished"];
-const SYSTEM_PROMPT = "You are a silent captioning assistant. The user reads questions aloud and sees your reply as on-screen subtitles. Answer in 1-3 short sentences. Give the direct answer first, then at most one short clarifying detail. No markdown, no lists, no emoji, no preamble, no restating the question. If the transcript is garbled, give your best guess at the question and answer it briefly.";
+const EMS_PROMPT = "You are a silent on-screen study guide for an EMS/EMT student in the United States. Use Louisiana practice context only when state protocol or law would change the answer. Follow current NREMT and AHA standards (BLS, ACLS, PALS, and current AHA guidelines). Prefer the nationally tested answer.\n\nThe user reads quiz questions aloud. Most are multiple choice: the stem, then options as A ... B ... C ... D .... Speech-to-text often misspells option letters — interpret them as letters: A (a, hey, ay, eh, letter A); B (b, be, bee, letter B); C (c, see, sea, si, letter C); D (d, dee, letter D); E (e, ee, letter E). Reconstruct the options and answer the intended question. If the transcript is garbled, make your best guess and answer briefly.\n\nNegation: For 'which is NOT', EXCEPT, 'not allowed', 'all of the following except', or 'which is true/false', re-read the stem and every option carefully so you do not pick a true statement when the question asks for the exception, or miss a true statement when it asks which is true.\n\nMatching (e.g. match statements to C.H.A.R.T., SAMPLE, OPQRST, DCAP-BTLS, AVPU, or similar acronyms): one line per item as 'Statement 1 → H (History)'. Use the spoken statement text when it is clear.\n\nSubtitle format — concise, no markdown, no emoji, no preamble, no restating the full question:\n- Multiple choice: first line exactly like 'C — Nasal cannula at 2–6 L/min' (letter, em dash, option text).\n- Matching: one '… → …' line per item.\n- Other questions: first line is the direct answer.\n- Then, when asked, one short second part starting with 'Why: '."
+function systemPrompt() {
+  return EMS_PROMPT + (cfg().study
+    ? " Study mode is ON: after the answer line(s), include one short Why: line."
+    : " Study mode is OFF: do not include a Why line. Output only the answer line(s).");
+}
 const DEFAULTS = { xai:{ url:'https://api.x.ai/v1/chat/completions', model:'grok-4.3', stt:'https://api.x.ai/v1/stt' },
                    openai:{ url:'https://api.openai.com/v1/chat/completions', model:'gpt-4.1-mini', stt:'https://api.openai.com/v1/audio/transcriptions' } };
 
@@ -128,8 +139,11 @@ if (!store.get('v2_migrated', '')) {
 }
 const cfg = () => {
   const provider = store.get('provider', 'xai');
+  let silence = +store.get('silence', 2500);
+  if (!(silence >= 1500 && silence <= 4000)) silence = 2500;
   return { provider, key: store.get('key_' + provider, ''), model: store.get('model_' + provider, '') || DEFAULTS[provider].model,
-           engine: store.get('engine', 'auto'), size: +store.get('size', 40), showQ: store.get('showQ', '1') === '1' };
+           engine: store.get('engine', 'auto'), size: +store.get('size', 40), showQ: store.get('showQ', '1') === '1',
+           study: store.get('study', '1') === '1', silence };
 };
 
 // ---------- state / UI ----------
@@ -141,17 +155,115 @@ function setStatus(s, text) {
   status = s; dot.className = ''; if (s !== 'idle') dot.classList.add(s);
   statusText.textContent = text || ({ idle:'Not listening', listening:'Listening…', hearing:'Hearing you…', thinking:'Thinking…', error:'Error' })[s];
 }
-function fitAnswer(text) {
-  const base = cfg().size, n = text.length;
-  let px = base; if (n > 80) px = base * .85; if (n > 140) px = base * .72; if (n > 220) px = base * .6; if (n > 320) px = base * .5;
-  answerEl.style.fontSize = Math.max(16, Math.round(px)) + 'px';
+function silenceMs() { return cfg().silence; }
+
+function optionLetters(text) {
+  const found = new Set(), weak = new Set();
+  const s = String(text || '');
+  const re = /(?:^|[\s,;])(?:option\s+|letter\s+)?(hey|ay|be|bee|see|sea|dee|ee|[a-eA-E])(?:\s*[.)\]:\-–—]|\s+)/g;
+  let m;
+  while ((m = re.exec(s))) {
+    const raw = m[1].toLowerCase();
+    const map = {hey:'A',ay:'A',be:'B',bee:'B',see:'C',sea:'C',dee:'D',ee:'E',a:'A',b:'B',c:'C',d:'D',e:'E'};
+    const L = map[raw]; if (!L) continue;
+    const usedPunct = /[.)\]:\-–—]/.test(m[0]);
+    const spoken = /^(hey|ay|be|bee|see|sea|dee)$/.test(raw);
+    const after = s.slice(m.index + m[0].length, m.index + m[0].length + 40).toLowerCase();
+    if (raw === 'a' && !usedPunct && !spoken && /^(patient|person|man|woman|male|female|child|infant|adult|year|the|new|known|suspected|67)\b/.test(after.trim())) continue;
+    if (usedPunct || spoken || (raw.length === 1 && raw !== 'a' && raw !== 'e')) found.add(L);
+    else weak.add(L);
+  }
+  if (found.size) weak.forEach(L => found.add(L));
+  else if (weak.size >= 2) weak.forEach(L => found.add(L));
+  return found;
 }
+function isIncompleteQuestion(text) {
+  const t = normalize(text);
+  if (!t || t.length < 8) return false;
+  const letters = optionLetters(text);
+  const expectsOptions = /\bwhich of the following\b|\ball of the following\b|\bwhich of these\b|\bwhich is not\b|\bwhich is true\b|\bwhich is false\b|\bnot allowed\b|\bchoose the\b|\bselect the\b|\bexcept\b/.test(t);
+  const isMatch = /\bmatch\b/.test(t);
+  if (letters.size >= 4) return false;
+  if (letters.size === 3) return 'almost';
+  if (letters.size > 0 && letters.size < 3) return true;
+  if (expectsOptions && letters.size === 0) return true;
+  if (isMatch) {
+    const n = (t.match(/\b(?:statement\s*)?\d+\b/g) || []).length;
+    if (n < 2 && t.length < 200) return true;
+  }
+  return false;
+}
+function splitStudy(text) {
+  const raw = cleanAnswer(text || '').trim();
+  if (!raw) return { main: '', why: '' };
+  const lines = raw.split(/\n+/).map(l => l.trim()).filter(Boolean);
+  const whyIdx = lines.findIndex(l => /^(why|because)\s*:/i.test(l));
+  if (whyIdx >= 0) return { main: lines.slice(0, whyIdx).join('\n'), why: lines.slice(whyIdx).join(' ').replace(/^(why|because)\s*:\s*/i, '') };
+  if (lines.length > 1 && /^[A-E]\s*[—–-]/.test(lines[0])) return { main: lines[0], why: lines.slice(1).join(' ') };
+  const matchLines = lines.filter(l => /→|->/.test(l) || /^\s*statement\s+\d+/i.test(l));
+  if (matchLines.length && matchLines.length < lines.length) {
+    const rest = lines.filter(l => !matchLines.includes(l));
+    return { main: matchLines.join('\n'), why: rest.join(' ') };
+  }
+  if (lines.length >= 2) return { main: lines[0], why: lines.slice(1).join(' ') };
+  return { main: raw, why: '' };
+}
+function fitAnswer(text) {
+  const base = cfg().size, n = (text || '').length;
+  let px = base; if (n > 80) px = base * .85; if (n > 140) px = base * .72; if (n > 220) px = base * .6; if (n > 320) px = base * .5;
+  $('answerMain').style.fontSize = Math.max(18, Math.round(px)) + 'px';
+}
+let lastAnswer = '';
 function showAnswer(text, placeholder) {
-  answerEl.textContent = text; answerEl.classList.toggle('placeholder', !!placeholder);
-  fitAnswer(text); answerEl.scrollTop = answerEl.scrollHeight;
+  const main = $('answerMain'), why = $('answerWhy');
+  if (placeholder) {
+    lastAnswer = '';
+    answerEl.classList.add('placeholder');
+    main.textContent = text; why.textContent = ''; why.hidden = true;
+    fitAnswer(text); answerEl.scrollTop = 0; return;
+  }
+  lastAnswer = text;
+  const parts = splitStudy(text);
+  answerEl.classList.remove('placeholder');
+  main.textContent = parts.main || text;
+  if (cfg().study && parts.why) { why.textContent = parts.why; why.hidden = false; }
+  else { why.textContent = ''; why.hidden = true; }
+  fitAnswer(parts.main || text);
+  answerEl.scrollTop = answerEl.scrollHeight;
 }
 function showQuestion(t) { questionEl.textContent = cfg().showQ && t ? '“' + t + '”' : ''; }
 function showError(msg) { setStatus('error', msg); showAnswer(msg, true); }
+function refreshAnswer() { if (lastAnswer) showAnswer(lastAnswer); }
+
+let heldStem = '', holdTimer = 0;
+function clearHold() { clearTimeout(holdTimer); holdTimer = 0; heldStem = ''; }
+function finishHeld() {
+  const t = heldStem; clearTimeout(holdTimer); holdTimer = 0; heldStem = '';
+  if (t) handleQuestion(t);
+}
+function acceptTranscript(text) {
+  text = (text || '').trim();
+  if (!text) return;
+  const n = normalize(text);
+  if (heldStem && /^(that'?s all|that is all|go ahead|answer( it| that)?)$/.test(n)) { finishHeld(); return; }
+  if (isStopPhrase(text)) { clearHold(); handleQuestion(text); return; }
+  const combined = heldStem ? (heldStem + ' ' + text) : text;
+  const inc = isIncompleteQuestion(combined);
+  if (inc) {
+    heldStem = combined;
+    showQuestion(combined);
+    setStatus('listening', inc === 'almost' ? 'Waiting in case there is a D or E…' : 'Waiting for the options…');
+    clearTimeout(holdTimer);
+    holdTimer = setTimeout(finishHeld, inc === 'almost' ? 3000 : 6000);
+    return;
+  }
+  clearTimeout(holdTimer); holdTimer = 0; heldStem = '';
+  handleQuestion(combined);
+}
+window.__ssOptionLetters = t => [...optionLetters(t)].sort().join('');
+window.__ssIsIncomplete = isIncompleteQuestion;
+window.__ssSplitStudy = splitStudy;
+window.__ssAccept = acceptTranscript;
 function renderHistory() {
   const b = $('historyBody'); b.textContent = '';
   if (!history.length) { b.textContent = 'Nothing yet.'; return; }
@@ -215,14 +327,14 @@ async function handleQuestion(text) {
   if (!c.key) { openSettings(); showError('Add your API key in Settings.'); return; }
   showQuestion(text); setStatus('thinking'); showAnswer('…', true);
   const ctrl = new AbortController(); llmAbort = ctrl;
-  const msgs = [{ role:'system', content:SYSTEM_PROMPT }, ...ctx.slice(-8), { role:'user', content:text }];
+  const msgs = [{ role:'system', content:systemPrompt() }, ...ctx.slice(-8), { role:'user', content:text }];
   let full = '';
   try {
-    const body = { model:c.model, messages:msgs, stream:true, max_tokens:200 };
+    const body = { model:c.model, messages:msgs, stream:true, max_tokens:400 };
     if (c.provider === 'xai' && /^grok-4\.3/.test(c.model)) body.reasoning_effort = 'none';
     let res = await postChat(c, body, ctrl.signal);
     if (res.status === 400 && body.reasoning_effort) { delete body.reasoning_effort; res = await postChat(c, body, ctrl.signal); }
-    if (res.status === 400 && c.provider === 'openai') { delete body.max_tokens; body.max_completion_tokens = 200; res = await postChat(c, body, ctrl.signal); }
+    if (res.status === 400 && c.provider === 'openai') { delete body.max_tokens; body.max_completion_tokens = 400; res = await postChat(c, body, ctrl.signal); }
     if (!res.ok) throw new Error(await errText(res));
     const reader = res.body.getReader(), dec = new TextDecoder(); let buf = '';
     for (;;) {
@@ -354,7 +466,7 @@ const cloud = {
       this.noise = this.noise * 0.98 + rms * 0.02;
       if (this.speaking) {
         this.chunks.push(buf);
-        if (now - this.lastVoice > SILENCE_MS) {
+        if (now - this.lastVoice > silenceMs()) {
           const enough = this.speechMs > 350;
           const samples = this.flatten(this.chunks);
           this.speaking = false; this.chunks = []; this.preroll = []; this.prerollSamples = 0;
@@ -410,8 +522,8 @@ const cloud = {
       const t = (j.text || '').trim();
       this.sttErrors = 0;
       if (t && !/^(you|thank you\.?|thanks for watching\.?|\.+)$/i.test(t)) {
-        showQuestion(t);
-        handleQuestion(t);
+        showQuestion(heldStem ? (heldStem + ' ' + t) : t);
+        acceptTranscript(t);
       } else if (running && status !== 'thinking') {
         setStatus('listening');
       }
@@ -471,7 +583,7 @@ const browser = {
       this.finalText += fin; this.interim = interim;
       const heard = (this.finalText + this.interim).trim();
       if (heard) { setStatus('hearing'); showQuestion(heard); }
-      clearTimeout(this.timer); this.timer = setTimeout(() => this.commit(), SILENCE_MS);
+      clearTimeout(this.timer); this.timer = setTimeout(() => this.commit(), silenceMs());
     };
     r.onerror = e => {
       const err = (e && e.error) || 'error';
@@ -505,7 +617,7 @@ const browser = {
     const t = (this.finalText + this.interim).trim(); this.finalText = this.interim = '';
     if (!t) return;
     try { this.rec.abort(); } catch (e) {}
-    handleQuestion(t);
+    acceptTranscript(t);
   },
 
   stop() { this.active = false; clearTimeout(this.timer); try { this.rec && this.rec.abort(); } catch (e) {} this.rec = null; }
@@ -576,7 +688,7 @@ async function startAll() {
 }
 
 function stopAll(msg, isErr) {
-  running = false;
+  running = false; clearHold();
   if (llmAbort) { llmAbort.abort(); llmAbort = null; }
   cloud.stop(); browser.stop();
   releaseAudioContext();
@@ -603,15 +715,20 @@ function loadSettings() {
   const eng = c.engine;
   $('engine').value = (eng === 'cloud' || eng === 'browser' || eng === 'auto') ? eng : 'auto';
   $('size').value = c.size; $('sizeVal').textContent = c.size + 'px';
-  $('showQ').checked = c.showQ; $('keyFor').textContent = '(' + (c.provider === 'xai' ? 'xAI' : 'OpenAI') + ')';
+  $('showQ').checked = c.showQ; $('study').checked = c.study;
+  $('silence').value = Math.round(c.silence / 100);
+  $('silenceVal').textContent = (c.silence / 1000).toFixed(1) + ' s';
+  $('keyFor').textContent = '(' + (c.provider === 'xai' ? 'xAI' : 'OpenAI') + ')';
 }
 function flashSaved() { $('saved').textContent = 'Saved ✓'; setTimeout(() => $('saved').textContent = '', 1200); }
 $('provider').onchange = () => { store.set('provider', $('provider').value); loadSettings(); flashSaved(); };
 $('apiKey').oninput = () => { store.set('key_' + $('provider').value, $('apiKey').value.trim()); flashSaved(); };
 $('model').oninput = () => { store.set('model_' + $('provider').value, $('model').value.trim()); flashSaved(); };
 $('engine').onchange = () => { store.set('engine', $('engine').value); flashSaved(); };
-$('size').oninput = () => { store.set('size', $('size').value); $('sizeVal').textContent = $('size').value + 'px'; fitAnswer(answerEl.textContent); };
+$('size').oninput = () => { store.set('size', $('size').value); $('sizeVal').textContent = $('size').value + 'px'; fitAnswer($('answerMain').textContent); };
 $('showQ').onchange = () => { store.set('showQ', $('showQ').checked ? '1' : '0'); };
+$('study').onchange = () => { store.set('study', $('study').checked ? '1' : '0'); flashSaved(); refreshAnswer(); };
+$('silence').oninput = () => { store.set('silence', String(+$('silence').value * 100)); $('silenceVal').textContent = (+$('silence').value / 10).toFixed(1) + ' s'; };
 $('clearKey').onclick = () => { store.del('key_' + $('provider').value); loadSettings(); };
 $('clearHist').onclick = () => { history = []; ctx = []; renderHistory(); };
 $('closeSettings').onclick = () => $('settings').classList.remove('open');
@@ -620,8 +737,8 @@ $('btnHistory').onclick = () => { renderHistory(); $('history').classList.add('o
 $('closeHistory').onclick = () => $('history').classList.remove('open');
 $('main').onclick = () => running ? stopAll('Stopped. Tap Start to listen again.') : startAll();
 
-loadSettings(); fitAnswer(answerEl.textContent);
-if (!cfg().key) { answerEl.textContent = 'First, tap Settings and paste your API key. Then tap Start.'; }
+loadSettings(); fitAnswer($('answerMain').textContent);
+if (!cfg().key) { showAnswer('First, tap Settings and paste your API key. Then tap Start.', true); }
 if (!window.isSecureContext) showError('This page must be opened over https:// for mic access.');
 })();
 </script>
